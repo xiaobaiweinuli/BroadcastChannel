@@ -240,47 +240,135 @@ async function fetchSingleChannel(Astro, channel, { before = '', after = '', id 
   }
 }
 
-// Search in all messages from channel (single request, fast)
+// Search in all messages from channel (parallel search with race condition)
 async function searchInChannel(Astro, targetChannels, q) {
-  console.info('Starting search for:', q, 'in channels:', targetChannels)
+  console.info('Starting parallel search for:', q, 'in channels:', targetChannels)
 
-  // Fetch all channels in parallel (each channel is one request to /s/channel)
-  const channelDataPromises = targetChannels.map((channel) =>
-    fetchSingleChannel(Astro, channel, {}).catch((error) => {
-      console.error(`Failed to fetch channel ${channel}:`, error)
-      return null
-    }),
-  )
+  const allMatchedPosts = []
+  const allSearchedCounts = []
+  const minResultsForEarlyReturn = 10 // Return early if we have at least 10 results
+  let earlyReturnTriggered = false
 
-  const channelDataList = (await Promise.all(channelDataPromises)).filter(Boolean)
+  // Search all channels in parallel
+  const channelSearchPromises = targetChannels.map(async (channel) => {
+    const channelPosts = []
+    const matchedPosts = []
+    let currentBefore = ''
+    let consecutiveEmptyPages = 0
+    let page = 0
+    
+    while (true) {
+      // Check if another channel already triggered early return
+      if (earlyReturnTriggered) {
+        console.info(`Channel ${channel}: Stopping early, sufficient results found`)
+        break
+      }
 
-  // Aggregate all posts from all channels
-  const allPosts = channelDataList.flatMap(data => data.posts || [])
+      page++
+      try {
+        const channelData = await fetchSingleChannel(Astro, channel, { before: currentBefore })
+        
+        if (!channelData || !channelData.posts || channelData.posts.length === 0) {
+          consecutiveEmptyPages++
+          if (consecutiveEmptyPages >= 2) {
+            break
+          }
+          continue
+        }
+
+        // Add posts and check for matches immediately
+        for (const post of channelData.posts) {
+          channelPosts.push(post)
+          
+          // Check if this post matches the search query
+          const searchTerm = q.toLowerCase().trim()
+          const isTagSearch = searchTerm.startsWith('#')
+          
+          let isMatch = false
+          if (isTagSearch) {
+            const tagName = searchTerm.substring(1)
+            isMatch = post.tags && post.tags.some(tag => tag.toLowerCase() === tagName)
+          } else {
+            const titleMatch = post.title?.toLowerCase().includes(searchTerm)
+            const textMatch = post.text?.toLowerCase().includes(searchTerm)
+            isMatch = titleMatch || textMatch
+          }
+          
+          if (isMatch) {
+            matchedPosts.push(post)
+          }
+        }
+
+        consecutiveEmptyPages = 0
+
+        // Check if we have enough results to return early
+        if (matchedPosts.length >= minResultsForEarlyReturn && !earlyReturnTriggered) {
+          console.info(`Channel ${channel}: Found ${matchedPosts.length} matches, triggering early return`)
+          earlyReturnTriggered = true
+        }
+
+        // Use the LAST post's ID as the cursor for next page
+        const lastPost = channelData.posts[channelData.posts.length - 1]
+        if (lastPost && lastPost.id && lastPost.id !== currentBefore) {
+          currentBefore = lastPost.id
+        } else {
+          break
+        }
+
+        // Log progress every 10 pages
+        if (page % 10 === 0) {
+          console.info(`Channel ${channel}: Page ${page}, searched ${channelPosts.length} posts, found ${matchedPosts.length} matches`)
+        }
+
+        // Small delay to avoid rate limiting
+        await new Promise(resolve => setTimeout(resolve, 30))
+      } catch (error) {
+        console.error(`Error fetching page ${page} for channel ${channel}:`, error)
+        break
+      }
+    }
+
+    console.info(`Channel ${channel}: Searched ${channelPosts.length} posts, found ${matchedPosts.length} matches`)
+    return { channelPosts, matchedPosts }
+  })
+
+  // Wait for all channels to complete (or stop early)
+  const results = await Promise.all(channelSearchPromises)
+
+  // Aggregate results
+  let totalSearched = 0
+  for (const result of results) {
+    totalSearched += result.channelPosts.length
+    allMatchedPosts.push(...result.matchedPosts)
+  }
 
   // Sort by datetime (newest first)
-  allPosts.sort((a, b) => new Date(b.datetime) - new Date(a.datetime))
+  allMatchedPosts.sort((a, b) => new Date(b.datetime) - new Date(a.datetime))
 
-  // Filter and highlight based on search query
-  const filteredPosts = filterAndHighlightPosts(allPosts, q)
+  // Highlight the search term in matched posts
+  const filteredPosts = allMatchedPosts.map(post => ({
+    ...post,
+    content: highlightInHTML(post.content, q),
+  }))
 
-  console.info(`Search complete. Found ${filteredPosts.length} matching posts out of ${allPosts.length} total`)
+  console.info(`Search complete. Found ${filteredPosts.length} matching posts out of ${totalSearched} total searched`)
 
-  // Use first channel as primary channel for title, description and avatar
-  const primaryChannel = channelDataList[0]
+  // Get channel info for metadata
+  const primaryChannelData = await fetchSingleChannel(Astro, targetChannels[0], {})
 
   return {
     posts: filteredPosts,
-    title: primaryChannel?.title,
-    description: primaryChannel?.description,
-    descriptionHTML: primaryChannel?.descriptionHTML,
-    avatar: primaryChannel?.avatar,
-    channels: channelDataList.map(d => ({
-      name: d.channel,
-      title: d.title,
-      avatar: d.avatar,
+    title: primaryChannelData?.title,
+    description: primaryChannelData?.description,
+    descriptionHTML: primaryChannelData?.descriptionHTML,
+    avatar: primaryChannelData?.avatar,
+    channels: targetChannels.map(c => ({
+      name: c,
+      title: primaryChannelData?.title,
+      avatar: primaryChannelData?.avatar,
     })),
     isMultiChannel: targetChannels.length > 1,
-    totalSearched: allPosts.length,
+    totalSearched,
     totalMatched: filteredPosts.length,
   }
 }
@@ -431,6 +519,9 @@ function filterAndHighlightPosts(posts, q) {
     })
   }
 }
+
+// Export fetchSingleChannel for API use
+export { fetchSingleChannel }
 
 // Get all unique tags from channel posts
 export async function getAllTags(Astro) {

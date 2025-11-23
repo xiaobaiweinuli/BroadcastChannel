@@ -1,72 +1,179 @@
 ---
 import Layout from '../layouts/base.astro'
 import Header from '../components/header.astro'
-import { getChannelInfo, getAllTags } from '../lib/telegram'
 import { getEnv } from '../lib/env'
 
-const channel = await getChannelInfo(Astro)
+// Get channel info for header (minimal, no posts)
+const channelsEnv = getEnv(import.meta.env, Astro, 'CHANNELS')
+const channels = channelsEnv ? channelsEnv.split(',').map(c => c.trim()).filter(Boolean) : []
+const defaultChannel = getEnv(import.meta.env, Astro, 'CHANNEL')
 
-channel.seo = {
-  title: 'Tags',
+const channelInfo = {
+  title: channels.length > 0 ? '多频道' : defaultChannel,
+  seo: {
+    title: 'Tags',
+  },
 }
-
-// Get tags from environment variable or auto-detect from posts
-const envTags = getEnv(import.meta.env, Astro, 'TAGS')
-let tags = []
-
-// Handle both boolean true and string 'true'/'TRUE' for auto-detection
-if (envTags === true || envTags === 'true' || envTags === 'TRUE') {
-  // Auto mode: extract all tags from posts
-  tags = await getAllTags(Astro)
-} else if (envTags && typeof envTags === 'string' && envTags.length > 0) {
-  // Manual mode: use specified tags
-  tags = envTags
-    .split(',')
-    .map((tag) => tag.trim())
-    .filter((tag) => tag.length > 0)
-} else {
-  // No tags configured
-  tags = []
-}
-
-// Count posts for each tag
-const tagCounts = {}
-channel.posts?.forEach((post) => {
-  if (post.tags && Array.isArray(post.tags)) {
-    post.tags.forEach((tag) => {
-      tagCounts[tag] = (tagCounts[tag] || 0) + 1
-    })
-  }
-})
 ---
 
-<Layout channel={channel} id="main-container">
-  <slot name="header">
-    <Header channel={channel} />
-  </slot>
+<Layout channel={channelInfo} id="main-container">
+  <Header channel={channelInfo} />
 
   <div class="section-title">Tags</div>
 
-  {
-    tags.length === 0 ? (
-      <div class="text-box">
-        <p>No tags configured. Set TAGS environment variable to enable tags.</p>
-        <p>Use TAGS=true for auto-detection, or TAGS=tag1,tag2,tag3 for specific tags.</p>
-      </div>
-    ) : (
-      <div class="tag-cloud">
-        {tags.map((tag: string) => {
-          const count = tagCounts[tag] || 0
-          return (
-            <div class="tag-cloud-item">
-              <a href={`/search/tag/${encodeURIComponent(tag)}`} class="tag">
-                {tag}
-              </a>
-              {count > 0 && <span class="tag-cloud-item-count">{count}</span>}
-            </div>
-          )
-        })}
-      </div>
-    )
-  }
+  <div id="tags-loading" style="text-align: center; padding: 40px;">
+    <p>加载标签中...</p>
+  </div>
+
+  <div id="tags-container" style="display: none;">
+    <div class="tag-cloud" id="tag-cloud">
+      <!-- Tags will be inserted here by JavaScript -->
+    </div>
+  </div>
+
+  <div id="tags-error" style="display: none;" class="text-box">
+    <p>加载标签失败，请刷新重试</p>
+  </div>
 </Layout>
+
+<script>
+  let abortController = null
+  let reader = null
+
+  async function loadTagsStreaming() {
+    const loadingDiv = document.getElementById('tags-loading')
+    const containerDiv = document.getElementById('tags-container')
+    const errorDiv = document.getElementById('tags-error')
+    const tagCloud = document.getElementById('tag-cloud')
+
+    let tags = []
+    let tagCounts = {}
+
+    function renderTag(tag) {
+      const count = tagCounts[tag] || 0
+      return `
+        <div class="tag-cloud-item" id="tag-${encodeURIComponent(tag)}">
+          <a href="/search/tag/${encodeURIComponent(tag)}" class="tag">
+            ${tag}
+          </a>
+          ${count > 0 ? `<span class="tag-cloud-item-count">${count}</span>` : ''}
+        </div>
+      `
+    }
+
+    function updateTagDisplay() {
+      // Sort tags alphabetically
+      const sortedTags = [...tags].sort()
+      tagCloud.innerHTML = sortedTags.map((tag) => renderTag(tag)).join('')
+    }
+
+    try {
+      abortController = new AbortController()
+
+      const response = await fetch('/api/tags-stream', {
+        signal: abortController.signal,
+      })
+
+      reader = response.body.getReader()
+      const decoder = new TextDecoder()
+
+      // Show container immediately
+      containerDiv.style.display = 'block'
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        const chunk = decoder.decode(value)
+        const lines = chunk.split('\n\n')
+
+        for (const line of lines) {
+          if (!line.trim() || !line.startsWith('data: ')) continue
+
+          try {
+            const data = JSON.parse(line.substring(6))
+
+            if (data.type === 'start') {
+              loadingDiv.innerHTML = `<p>正在从 ${data.channels.length} 个频道收集标签...</p>`
+            } else if (data.type === 'new_tags') {
+              // Add new tags immediately
+              data.tags.forEach((tag) => {
+                if (!tags.includes(tag)) {
+                  tags.push(tag)
+                }
+                tagCounts[tag] = data.tagCounts[tag] || tagCounts[tag] || 0
+              })
+
+              // Update display
+              updateTagDisplay()
+            } else if (data.type === 'progress') {
+              loadingDiv.innerHTML = `<p>收集中... (${data.channel}: ${data.posts} 条消息, ${data.tags} 个标签)</p>`
+            } else if (data.type === 'complete') {
+              // Final update with all tags
+              tags = data.tags
+              tagCounts = data.tagCounts
+
+              loadingDiv.style.display = 'none'
+
+              if (!tags || tags.length === 0) {
+                errorDiv.style.display = 'block'
+                errorDiv.innerHTML = `
+                  <p>未找到标签</p>
+                  <p>共搜索 ${data.totalPosts} 条消息</p>
+                `
+                containerDiv.style.display = 'none'
+                return
+              }
+
+              // Final display update
+              updateTagDisplay()
+            } else if (data.type === 'error') {
+              throw new Error(data.message)
+            }
+          } catch (e) {
+            console.error('Parse error:', e)
+          }
+        }
+      }
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        console.log('Tags loading aborted by user')
+        return
+      }
+      console.error('Failed to load tags:', error)
+      loadingDiv.style.display = 'none'
+      errorDiv.style.display = 'block'
+      errorDiv.innerHTML = '<p>加载标签失败，请刷新重试</p>'
+    }
+  }
+
+  // Cleanup function
+  function cleanupTagsLoading() {
+    if (abortController) {
+      console.log('Aborting tags loading...')
+      abortController.abort()
+      abortController = null
+    }
+    if (reader) {
+      reader.cancel()
+      reader = null
+    }
+  }
+
+  // Abort when page is hidden or unloaded
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      cleanupTagsLoading()
+    }
+  })
+
+  window.addEventListener('beforeunload', cleanupTagsLoading)
+  window.addEventListener('pagehide', cleanupTagsLoading)
+
+  // Load tags when page loads
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', loadTagsStreaming)
+  } else {
+    loadTagsStreaming()
+  }
+</script>

@@ -1,22 +1,318 @@
 ---
-import List from '../../../components/list.astro'
-import { getChannelInfo } from '../../../lib/telegram'
+import Layout from '../../../layouts/base.astro'
+import Header from '../../../components/header.astro'
+import { getEnv } from '../../../lib/env'
 
 const tagName = decodeURIComponent(Astro.params.tag || '')
 const q = `#${tagName}`
 const channelParam = Astro.url.searchParams.get('channel') || ''
 
-// If channel parameter is provided, search only in that channel
-const channel = await getChannelInfo(Astro, {
-  q,
-  singleChannel: channelParam || undefined,
-})
+// Get channel info for header
+const channelsEnv = getEnv(import.meta.env, Astro, 'CHANNELS')
+const channels = channelsEnv ? channelsEnv.split(',').map(c => c.trim()).filter(Boolean) : []
+const defaultChannel = getEnv(import.meta.env, Astro, 'CHANNEL')
 
-const scopeText = channelParam ? ` in ${channel.title}` : ''
-
-channel.seo = {
-  title: `Tag: ${tagName}${scopeText}`,
+const channelInfo = {
+  title: channelParam || (channels.length > 0 ? '多频道' : defaultChannel),
+  seo: {
+    title: `标签: ${tagName}`,
+  },
 }
 ---
 
-<List channel={channel} before={false} after={false} searchQuery={q} />
+<Layout channel={channelInfo} id="main-container">
+  <Header channel={channelInfo} />
+
+  <div class="text-box search-info">
+    <p id="search-status">正在搜索标签 "<span id="search-query">#{tagName}</span>"...</p>
+    <p id="search-stats" style="display: none;">
+      找到 <span id="match-count">0</span> 条结果
+      <span id="search-count-text"></span>
+    </p>
+  </div>
+
+  <div class="items" id="search-results">
+    <!-- Results will be inserted here by JavaScript -->
+  </div>
+
+  <div id="search-loading" style="text-align: center; padding: 20px;">
+    <p>搜索中，请稍候...</p>
+  </div>
+</Layout>
+
+<script define:vars={{ q, channelParam }}>
+  // Client-side streaming search with abort support and cache
+  let abortController = null
+  let reader = null
+
+  let displayedPostIds = new Set()
+
+  async function checkCacheAndDisplay() {
+    const resultsContainer = document.getElementById('search-results')
+    const loadingDiv = document.getElementById('search-loading')
+    const matchCount = document.getElementById('match-count')
+    const searchCountText = document.getElementById('search-count-text')
+
+    try {
+      // Check global search cache
+      const params = new URLSearchParams({ q })
+      if (channelParam) {
+        params.append('channels', channelParam)
+      }
+
+      const response = await fetch(`/api/search-cache?${params}`)
+      const data = await response.json()
+
+      if (data.cached && data.posts && data.posts.length > 0) {
+        console.log(`Found ${data.posts.length} cached posts for tag "${q}"`)
+
+        // Display cached posts immediately
+        data.posts.forEach((post) => {
+          const postId = `${post.channel}-${post.id}`
+          if (displayedPostIds.has(postId)) return
+
+          displayedPostIds.add(postId)
+
+          const postHtml = `
+            <div class="item">
+              <div class="time-box">
+                <div class="dot"></div>
+                <div class="time">${new Date(post.datetime).toLocaleString('zh-CN')}</div>
+              </div>
+              ${post.channel ? `<a href="/channels/${encodeURIComponent(post.channel)}" class="channel-badge" title="查看 ${post.channel} 频道">${post.channel}</a>` : ''}
+              <div class="text-box content">
+                ${post.content}
+              </div>
+              ${
+                post.tags && post.tags.length > 0
+                  ? `<div class="tag-box">
+                  ${post.tags
+                    .map(
+                      (tag) =>
+                        `<a href="/search/tag/${encodeURIComponent(tag)}" class="tag">#${tag}</a>`
+                    )
+                    .join(' ')}
+                </div>`
+                  : ''
+              }
+            </div>
+          `
+          resultsContainer.insertAdjacentHTML('beforeend', postHtml)
+        })
+
+        matchCount.textContent = data.posts.length
+
+        if (data.complete) {
+          loadingDiv.innerHTML = '<p>显示缓存结果，验证更新中...</p>'
+          if (data.totalSearched) {
+            searchCountText.textContent = ` (共搜索 ${data.totalSearched} 条消息)`
+          }
+          return { cached: true, complete: true, fresh: data.fresh }
+        } else {
+          loadingDiv.innerHTML = '<p>显示缓存结果，继续搜索中...</p>'
+          return { cached: true, complete: false, fresh: data.fresh }
+        }
+      }
+    } catch (error) {
+      console.error('Cache check error:', error)
+    }
+
+    return { cached: false, complete: false }
+  }
+
+  async function performStreamingSearch() {
+    const resultsContainer = document.getElementById('search-results')
+    const loadingDiv = document.getElementById('search-loading')
+    const statusP = document.getElementById('search-status')
+    const statsP = document.getElementById('search-stats')
+    const matchCount = document.getElementById('match-count')
+    const searchCountText = document.getElementById('search-count-text')
+
+    const posts = []
+    let totalMatched = 0
+    let totalSearched = 0
+
+    try {
+      // Create abort controller for this search
+      abortController = new AbortController()
+
+      const params = new URLSearchParams({ q })
+      if (channelParam) {
+        params.append('channel', channelParam)
+      }
+
+      const response = await fetch(`/api/search-stream?${params}`, {
+        signal: abortController.signal,
+      })
+
+      reader = response.body.getReader()
+      const decoder = new TextDecoder()
+
+      statusP.style.display = 'none'
+      statsP.style.display = 'block'
+      loadingDiv.innerHTML = '<p>搜索中...</p>'
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        const chunk = decoder.decode(value)
+        const lines = chunk.split('\n\n')
+
+        for (const line of lines) {
+          if (!line.trim() || !line.startsWith('data: ')) continue
+
+          try {
+            const data = JSON.parse(line.substring(6))
+
+            if (data.type === 'match') {
+              // Check if already displayed
+              const postId = `${data.channel}-${data.post.id}`
+              if (displayedPostIds.has(postId)) {
+                continue
+              }
+
+              displayedPostIds.add(postId)
+
+              // Add new match to results immediately
+              posts.push(data.post)
+              totalMatched = data.totalMatched
+
+              const postHtml = `
+                <div class="item">
+                  <div class="time-box">
+                    <div class="dot"></div>
+                    <div class="time">${new Date(data.post.datetime).toLocaleString('zh-CN')}</div>
+                  </div>
+                  ${data.channel ? `<a href="/channels/${encodeURIComponent(data.channel)}" class="channel-badge" title="查看 ${data.channel} 频道">${data.channel}</a>` : ''}
+                  <div class="text-box content">
+                    ${data.post.content}
+                  </div>
+                  ${
+                    data.post.tags && data.post.tags.length > 0
+                      ? `<div class="tag-box">
+                      ${data.post.tags
+                        .map(
+                          (tag) =>
+                            `<a href="/search/tag/${encodeURIComponent(tag)}" class="tag">#${tag}</a>`
+                        )
+                        .join(' ')}
+                    </div>`
+                      : ''
+                  }
+                </div>
+              `
+
+              resultsContainer.insertAdjacentHTML('beforeend', postHtml)
+              matchCount.textContent = totalMatched
+            } else if (data.type === 'progress') {
+              loadingDiv.innerHTML = `<p>搜索中... (${data.channel}: ${data.searched} 条消息)</p>`
+            } else if (data.type === 'complete') {
+              totalSearched = data.totalSearched
+              totalMatched = data.totalMatched
+
+              loadingDiv.style.display = 'none'
+              matchCount.textContent = totalMatched
+              searchCountText.textContent = ` (共搜索 ${totalSearched} 条消息)`
+
+              if (totalMatched === 0) {
+                resultsContainer.innerHTML = '<div class="text-box">未找到匹配的结果</div>'
+              }
+            } else if (data.type === 'error') {
+              loadingDiv.innerHTML = `<p style="color: red;">搜索失败: ${data.message}</p>`
+            }
+          } catch (e) {
+            console.error('Parse error:', e)
+          }
+        }
+      }
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        console.log('Search aborted by user')
+        return
+      }
+      console.error('Search error:', error)
+      loadingDiv.innerHTML = '<p style="color: red;">搜索失败，请重试</p>'
+    }
+  }
+
+  // Cleanup function to abort search
+  function cleanupSearch() {
+    if (abortController) {
+      console.log('Aborting search...')
+      abortController.abort()
+      abortController = null
+    }
+    if (reader) {
+      reader.cancel()
+      reader = null
+    }
+  }
+
+  // Abort search when page is hidden or unloaded
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      cleanupSearch()
+    }
+  })
+
+  window.addEventListener('beforeunload', cleanupSearch)
+  window.addEventListener('pagehide', cleanupSearch)
+
+  // Start search when page loads
+  async function startSearch() {
+    // First check cache and display if available
+    const cacheResult = await checkCacheAndDisplay()
+
+    // Always perform search to check for new content
+    // Even if we have cache, we want to ensure it's up to date
+    if (cacheResult.cached && cacheResult.fresh) {
+      // Cache is very fresh (< 30 seconds), show it and optionally refresh in background
+      document.getElementById('search-loading').innerHTML =
+        '<p>显示最近结果，检查更新中...</p>'
+    }
+
+    // Perform streaming search (will add any new results)
+    await performStreamingSearch()
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startSearch)
+  } else {
+    startSearch()
+  }
+</script>
+
+<style>
+  .search-info {
+    color: var(--secondary-color);
+    background-color: var(--code-background-color);
+    margin-bottom: 1rem;
+  }
+
+  #search-loading {
+    color: var(--secondary-color);
+  }
+
+  .channel-badge {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 2px 8px;
+    font-size: 0.75em;
+    color: var(--secondary-color);
+    background-color: var(--cell-background-color);
+    border-radius: 4px;
+    border: 1px solid var(--border-color);
+    font-weight: 500;
+    text-decoration: none;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+
+  .channel-badge:hover {
+    background-color: var(--highlight-color);
+    color: var(--card-background);
+    border-color: var(--highlight-color);
+    transform: translateY(-1px);
+  }
+</style>
